@@ -107,3 +107,14 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+uint64
+sys_getcnt(void)
+{
+  int syscall_num;
+  
+  argint(0, &syscall_num);
+  
+  // Return the count for the given syscall number
+  return get_syscall_count(syscall_num);
+}
