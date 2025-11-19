@@ -15,6 +15,10 @@ struct proc *initproc;
 int nextpid = 1;
 struct spinlock pid_lock;
 
+// Lottery scheduler variables
+int total_tickets = 0;
+struct spinlock ticket_lock;
+
 extern void forkret(void);
 static void freeproc(struct proc *p);
 
@@ -51,6 +55,7 @@ procinit(void)
   
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  initlock(&ticket_lock, "ticket_lock");
   for(p = proc; p < &proc[NPROC]; p++) {
       initlock(&p->lock, "proc");
       p->state = UNUSED;
@@ -124,6 +129,8 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->tickets = 1;  // Default: 1 ticket
+  p->ticks = 0;    // Initialize ticks counter
 
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
@@ -168,6 +175,8 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  p->tickets = 0;
+  p->ticks = 0;
   p->state = UNUSED;
 }
 
@@ -289,6 +298,9 @@ kfork(void)
   np->cwd = idup(p->cwd);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
+
+  // Inherit tickets from parent
+  np->tickets = p->tickets;
 
   pid = np->pid;
 
@@ -414,6 +426,16 @@ kwait(uint64 addr)
   }
 }
 
+// Simple pseudo-random number generator (Linear Congruential Generator)
+static unsigned long rand_seed = 1;
+
+unsigned long
+rand(void)
+{
+  rand_seed = rand_seed * 1664525 + 1013904223;
+  return rand_seed;
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -437,25 +459,42 @@ scheduler(void)
     intr_on();
     intr_off();
 
-    int found = 0;
+    // Lottery scheduling: calculate total tickets for RUNNABLE processes
+    int total = 0;
     for(p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if(p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
+        total += p->tickets;
       }
       release(&p->lock);
     }
-    if(found == 0) {
+
+    if(total > 0) {
+      // Pick a winning ticket
+      int winner = (rand() % total) + 1;
+      int counter = 0;
+      
+      // Find the process that holds the winning ticket
+      for(p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if(p->state == RUNNABLE) {
+          counter += p->tickets;
+          if(counter >= winner) {
+            // This process wins the lottery
+            p->state = RUNNING;
+            c->proc = p;
+            swtch(&c->context, &p->context);
+
+            // Process is done running for now.
+            // It should have changed its p->state before coming back.
+            c->proc = 0;
+            release(&p->lock);
+            break;
+          }
+        }
+        release(&p->lock);
+      }
+    } else {
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }
